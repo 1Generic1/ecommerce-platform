@@ -13,9 +13,24 @@ export type AuditAction =
   | 'variant.deactivate'
   | 'stock.update'
   | 'category.create'
-  | 'category.update';
+  | 'category.update'
+  | 'order.create'
+  | 'order.expire'
+  | 'order.pay'
+  // Raised by the payment incident paths, cleared by an admin. Both are kept
+  // forever: the pair is the only record of what went wrong with someone's
+  // money and who decided it was dealt with.
+  | 'order.flag_review'
+  | 'order.review_resolved'
+  // The refund trail. request and settle are separate entries on purpose:
+  // one records who decided to return money, the other records the gateway
+  // confirming it, and they can be hours apart or never meet. A single
+  // "refunded" action would lose which of the two actually happened.
+  | 'refund.request'
+  | 'refund.settle'
+  | 'refund.fail';
 
-export type AuditEntityType = 'Product' | 'ProductVariant' | 'Category';
+export type AuditEntityType = 'Product' | 'ProductVariant' | 'Category' | 'Order';
 
 export interface AuditEntry {
   actorId?: string | null;

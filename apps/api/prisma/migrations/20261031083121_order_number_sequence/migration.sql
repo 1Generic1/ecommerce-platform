@@ -1,0 +1,16 @@
+-- Customer-facing order numbers: EC-2026-00147.
+--
+-- One global sequence. The year is stamped on from the order's own date at
+-- checkout, so the counter does not reset each January; resetting would need
+-- a sequence per year for a purely cosmetic gain.
+--
+-- nextval is deliberately outside transaction control, which is what makes
+-- it safe under concurrency: two simultaneous checkouts can never receive
+-- the same number. The cost is that a rolled-back checkout burns a number
+-- and leaves a gap in the visible sequence. Gaps are invisible to customers;
+-- duplicates would break support and the orderNumber unique index.
+--
+-- NOTE: this is an order number, not an invoice number. If formal invoices
+-- ever need gapless numbering, give them their own series with a locked
+-- counter table.
+CREATE SEQUENCE IF NOT EXISTS order_number_seq AS BIGINT START 1;

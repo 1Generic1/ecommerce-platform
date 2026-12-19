@@ -135,6 +135,34 @@ export class CartService {
     return this.present(await this.loadCart(cart.id), cart.sessionId);
   }
 
+  // Called by the payments module inside its webhook transaction, once an
+  // order is paid. Removes only the lines that were actually bought, so a
+  // partial checkout leaves the rest of the cart intact.
+  //
+  // Takes a cartId rather than a CartOwner because a webhook has no caller to
+  // identify: Order.cartId records which cart the order came from, and for a
+  // guest that is the only route back to their cart.
+  //
+  // Returns the number of lines removed. Zero is normal — the customer may
+  // have emptied the cart themselves between paying and the webhook landing.
+  async removePurchasedLines(
+    cartId: string,
+    variantIds: string[],
+    tx?: Tx,
+  ): Promise<number> {
+    if (variantIds.length === 0) {
+      return 0;
+    }
+
+    const client = tx ?? this.prisma;
+
+    const { count } = await client.cartItem.deleteMany({
+      where: { cartId, variantId: { in: variantIds } },
+    });
+
+    return count;
+  }
+
   // ---------- merge on login ----------
 
   // Called by the client immediately after login, with both the access

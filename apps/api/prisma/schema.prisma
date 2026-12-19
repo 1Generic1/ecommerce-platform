@@ -259,8 +259,24 @@ model Order {
   shippingAddress Json
   couponCode      String?
   notes           String?
+  // The cart this order was checked out from. Recorded so the payment
+  // webhook can clear exactly the purchased lines: a guest cart is keyed by
+  // sessionId, which the order does not store. Nullable, and deliberately
+  // not a relation — the cart may be deleted later and the order should not
+  // care.
+  cartId          String?
+
+  // Set when an order needs a human: money received against an order that
+  // could not be settled, stock that could not be taken out, or a second
+  // successful charge. Cleared by an admin; reviewReason is kept afterwards
+  // as history.
+  needsReview     Boolean     @default(false)
+  reviewReason    String?
 
   placedAt        DateTime    @default(now())
+  // When a PENDING order's stock hold lapses. The expiry job releases the
+  // reservation and cancels the order after this. Null once paid.
+  reservationExpiresAt DateTime?
   paidAt          DateTime?
   shippedAt       DateTime?
   deliveredAt     DateTime?
@@ -278,6 +294,8 @@ model Order {
   @@index([userId])
   @@index([status])
   @@index([placedAt])
+  @@index([status, reservationExpiresAt])
+  @@index([needsReview])
   @@map("orders")
 }
 
@@ -302,6 +320,24 @@ model OrderItem {
   @@map("order_items")
 }
 
+// Makes a retried write safe to repeat. Checkout needs it because an order
+// has no natural unique key: without this, a double-tapped Pay button
+// creates two orders and reserves stock twice.
+model IdempotencyKey {
+  key         String   @id
+  userId      String?
+  endpoint    String
+  requestHash String
+  // 0 means "in progress": the row is inserted before the handler runs, so
+  // a concurrent duplicate collides on the primary key instead of racing.
+  statusCode  Int      @default(0)
+  response    Json?
+  createdAt   DateTime @default(now())
+
+  @@index([createdAt])
+  @@map("idempotency_keys")
+}
+
 model Payment {
   id            String          @id @default(uuid())
   orderId       String
@@ -312,6 +348,20 @@ model Payment {
   currency      String          @default("NGN")
   paidAt        DateTime?
   rawResponse   Json?
+  // What the gateway says it actually collected, written on verification.
+  // Stored so a mismatch between what we charged and what was taken is
+  // findable by query, rather than only through a best-effort review flag.
+  verifiedAmountMinor Int?
+  verifiedCurrency    String?
+  // When the gateway reconciler last asked about this attempt and got no
+  // resolution. Stamped on an inconclusive check so the reconciler rotates
+  // through its candidates instead of re-reading the same oldest rows every
+  // run and starving newer ones — which are the time-critical ones, since
+  // their orders still hold stock.
+  //
+  // Null means never asked. The recheck interval lives in code, not here, so
+  // changing it applies to rows already stamped.
+  lastReconciledAt    DateTime?
   createdAt     DateTime        @default(now())
   updatedAt     DateTime        @updatedAt
 
@@ -332,6 +382,28 @@ model Refund {
   reference     String?       @unique
   status        PaymentStatus @default(PENDING)
   createdBy     String?
+  // Which units, if any, an admin said were coming back into stock, as
+  // [{ variantId, quantity }]. Recorded at request time and applied only when
+  // the gateway CONFIRMS the refund — a refund can be accepted and then fail,
+  // and restocking on acceptance would invent units that never came back.
+  // reconcileReserved() cannot detect that, because it only repairs
+  // `reserved`, never `quantity`.
+  //
+  // Null means no restock, which is the default: a refund says money went
+  // back and says nothing about whether goods did.
+  restockLines  Json?
+  // What the gateway actually returned, from a successful verification.
+  // Written in the same guarded UPDATE that moves the refund to SUCCESSFUL,
+  // so the pair is either both set or both null, and a SUCCESSFUL refund
+  // always carries both — the two CHECKs below are what make that true
+  // rather than merely intended.
+  //
+  // Nullable rather than required because settle() is not the only thing that
+  // can ever touch a refund row. A hand correction is the exit from the
+  // currency-mismatch dead end in requestRefund(), and that exit has to be
+  // able to write a row in stages.
+  verifiedAmountMinor Int?
+  verifiedCurrency    String?
   createdAt     DateTime      @default(now())
   processedAt   DateTime?
 
@@ -340,6 +412,7 @@ model Refund {
 
   @@index([paymentId])
   @@index([orderId])
+  @@index([status])
   @@map("refunds")
 }
 
@@ -347,11 +420,17 @@ model WebhookEvent {
   id          String          @id @default(uuid())
   provider    PaymentProvider
   eventId     String
+  // Set only after the signature has been validated — an unverified payload
+  // must never create a trusted payment association. Null when the event
+  // carried no reference. Makes "signed event for a reference we never
+  // issued" a detectable state instead of a lost log line.
+  reference   String?
   payload     Json
   processedAt DateTime?
   createdAt   DateTime        @default(now())
 
   @@unique([provider, eventId])
+  @@index([reference])
   @@map("webhook_events")
 }
 
