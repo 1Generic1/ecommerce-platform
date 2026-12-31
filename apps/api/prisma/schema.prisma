@@ -288,6 +288,7 @@ model Order {
   items           OrderItem[]
   payments        Payment[]
   refunds         Refund[]
+  shipments       Shipment[]
 
   couponRedemption CouponRedemption?
 
@@ -311,9 +312,15 @@ model OrderItem {
   unitPriceMinor Int
   quantity       Int
   totalMinor     Int
+  // How many of this line are allocated to a live parcel. Guarded in the
+  // WHERE clause on every write, with a CHECK as the backstop — the same
+  // arrangement as inventory.reserved, for the same reason. Unlike the
+  // fields above it is not a snapshot: it changes as parcels go out.
+  shippedQuantity Int            @default(0)
 
   order          Order           @relation(fields: [orderId], references: [id], onDelete: Cascade)
   variant        ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  shipmentItems  ShipmentItem[]
 
   @@index([orderId])
   @@index([variantId])
@@ -599,4 +606,63 @@ model AuditLog {
   @@index([actorId])
   @@index([createdAt])
   @@map("audit_logs")
+}
+
+enum ShipmentStatus {
+  // Packed and allocated, not yet handed to a carrier. Its quantities already
+  // count against the order's lines, so stock cannot be promised twice.
+  PENDING
+  IN_TRANSIT
+  DELIVERED
+  // Never went out, or came back undelivered. Releases its quantities back to
+  // the unshipped pool, which is why every rollup ignores this status.
+  CANCELLED
+}
+
+model Shipment {
+  id             String         @id @default(uuid())
+  orderId        String
+  // Human-facing, like orderNumber, and from a sequence for the same reason:
+  // two parcels packed at once must never share one.
+  shipmentNumber String         @unique
+  status         ShipmentStatus @default(PENDING)
+
+  // Free text. See the note in docs/inventory-invariants.md: this records
+  // where a parcel left from, and is NOT a warehouse the system can reserve
+  // against.
+  origin         String?
+  carrier        String?
+  trackingNumber String?
+  trackingUrl    String?
+  notes          String?
+
+  createdBy      String?
+  createdAt      DateTime       @default(now())
+  shippedAt      DateTime?
+  deliveredAt    DateTime?
+  cancelledAt    DateTime?
+  updatedAt      DateTime       @updatedAt
+
+  order          Order          @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  items          ShipmentItem[]
+
+  @@index([orderId])
+  @@index([status])
+  @@map("shipments")
+}
+
+model ShipmentItem {
+  id          String    @id @default(uuid())
+  shipmentId  String
+  orderItemId String
+  quantity    Int
+
+  shipment    Shipment  @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  orderItem   OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Restrict)
+
+  // One line per order item per parcel. Without this a parcel could carry the
+  // same line twice and the counter would be right while the paperwork lied.
+  @@unique([shipmentId, orderItemId])
+  @@index([orderItemId])
+  @@map("shipment_items")
 }

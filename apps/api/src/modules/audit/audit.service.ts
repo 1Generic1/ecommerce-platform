@@ -17,6 +17,10 @@ export type AuditAction =
   | 'order.create'
   | 'order.expire'
   | 'order.pay'
+  // Somebody started packing. Informational only: nothing in the system
+  // depends on an order passing through PROCESSING, and markShipped accepts
+  // PAID and PROCESSING alike.
+  | 'order.processing'
   // Raised by the payment incident paths, cleared by an admin. Both are kept
   // forever: the pair is the only record of what went wrong with someone's
   // money and who decided it was dealt with.
@@ -28,7 +32,19 @@ export type AuditAction =
   // "refunded" action would lose which of the two actually happened.
   | 'refund.request'
   | 'refund.settle'
-  | 'refund.fail';
+  | 'refund.fail'
+  // The fulfilment trail, recorded against the ORDER like refunds are, with
+  // the shipment number and its lines in `after`. Somebody chasing a late
+  // parcel starts from the order; they do not have a shipment id.
+  //
+  // ship and deliver are separate from create for the same reason request and
+  // settle are: a parcel is packed on Monday, handed over on Tuesday and
+  // delivered on Friday, and which of those has happened is the entire
+  // question when a customer asks where their things are.
+  | 'shipment.create'
+  | 'shipment.ship'
+  | 'shipment.deliver'
+  | 'shipment.cancel';
 
 export type AuditEntityType = 'Product' | 'ProductVariant' | 'Category' | 'Order';
 

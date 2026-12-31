@@ -48,7 +48,19 @@ export type ReviewReason =
   | 'possible_double_payment'
   | 'payment_amount_mismatch'
   | 'refund_needs_attention'
-  | 'refund_failed';
+  | 'refund_failed'
+  // A parcel that went out and was then cancelled — lost in transit, or
+  // recalled. Its quantities return to the unshipped pool and the order drops
+  // back to PAID, so somebody has to decide whether to re-ship or refund.
+  | 'shipment_cancelled'
+  // A parcel that has been in transit far longer than the carrier's own
+  // worst case. Nothing is wrong with our data; the parcel is the problem.
+  | 'shipment_stalled'
+   // A cancelled parcel whose lines could not be released, because
+  // shippedQuantity was already below what it claimed. The units stay
+  // allocated to a parcel that no longer exists and no reconciler repairs
+  // them, so this is a correction somebody makes by hand.
+  | 'shipment_release_failed';
   
 type CartView = Awaited<ReturnType<CartService['getCart']>>;
 type CartLine = CartView['items'][number];
@@ -447,6 +459,131 @@ export class OrdersService {
         currency: true,
       },
     });
+  }
+
+  // ---------- fulfilment ----------
+
+  // Called by ShipmentsService inside its transaction, once every line of the
+  // order is allocated to a live parcel and no parcel is still sitting packed.
+  //
+  // Guarded exactly like markPaid, and for the same reason: a refund settling
+  // between the rollup's read and this write must not then be overwritten by a
+  // status claiming the goods went out afterwards. Zero rows means the order
+  // moved under us, and the caller treats that as "nothing to do".
+  //
+  // From PAID or PROCESSING only. A second call is a no-op rather than a
+  // second shippedAt, and REFUNDED and CANCELLED are never reachable from
+  // here — a refunded order does not become shipped because a parcel scanned.
+  async markShipped(
+    orderId: string,
+    shippedAt: Date,
+    tx: Prisma.TransactionClient,
+  ) {
+    const taken = await tx.order.updateMany({
+      where: {
+        id: orderId,
+        status: { in: [OrderStatus.PAID, OrderStatus.PROCESSING] },
+      },
+      data: { status: OrderStatus.SHIPPED, shippedAt },
+    });
+
+    if (taken.count !== 1) {
+      return null;
+    }
+
+    return tx.order.findUniqueOrThrow({
+      where: { id: orderId },
+      select: { id: true, orderNumber: true, userId: true, email: true },
+    });
+  }
+
+  // From SHIPPED only, deliberately. A parcel handed over and delivered inside
+  // one transaction rolls up through markShipped first, so shippedAt is always
+  // set before deliveredAt is. Accepting PAID here instead would let an order
+  // carry a delivery date with no dispatch date, which reads as corruption to
+  // anyone looking at it later.
+  async markDelivered(
+    orderId: string,
+    deliveredAt: Date,
+    tx: Prisma.TransactionClient,
+  ) {
+    const taken = await tx.order.updateMany({
+      where: { id: orderId, status: OrderStatus.SHIPPED },
+      data: { status: OrderStatus.DELIVERED, deliveredAt },
+    });
+
+    if (taken.count !== 1) {
+      return null;
+    }
+
+    return tx.order.findUniqueOrThrow({
+      where: { id: orderId },
+      select: { id: true, orderNumber: true, userId: true, email: true },
+    });
+  }
+
+  // The one status transition in this service that goes backwards.
+  //
+  // Cancelling a parcel that was already in transit releases its quantities,
+  // so the order is no longer fully shipped and must stop claiming to be.
+  // Leaving it SHIPPED would hide a lost parcel behind a green status.
+  //
+  // From SHIPPED only. A DELIVERED order whose parcel is later cancelled is a
+  // return, and returns are not built — ShipmentsService refuses that case
+  // rather than pretending this handles it.
+  //
+  // shippedAt is deliberately left set: something did go out, and that is
+  // history worth keeping, the same reasoning as cancelledAt surviving
+  // CANCELLED -> REFUNDED. deliveredAt is untouched because SHIPPED never had
+  // one. The caller flags the order for review in the same transaction.
+  async revertFulfilment(orderId: string, tx: Prisma.TransactionClient) {
+    const taken = await tx.order.updateMany({
+      where: { id: orderId, status: OrderStatus.SHIPPED },
+      data: { status: OrderStatus.PAID },
+    });
+
+    return taken.count === 1;
+  }
+
+  // Optional and purely informational: somebody has started packing. Nothing
+  // depends on an order passing through it, and markShipped accepts PAID and
+  // PROCESSING alike, so a store that packs same-day can ignore it entirely.
+  async startProcessing(
+    orderId: string,
+    actor: { id: string; email: string; role: Role },
+  ) {
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      select: { orderNumber: true, status: true },
+    });
+
+    if (!order) {
+      throw new NotFoundException('Order not found');
+    }
+
+    const taken = await this.prisma.order.updateMany({
+      where: { id: orderId, status: OrderStatus.PAID },
+      data: { status: OrderStatus.PROCESSING },
+    });
+
+    if (taken.count !== 1) {
+      throw new ConflictException(
+        `Order ${order.orderNumber} is ${order.status.toLowerCase()} — only a paid order can be moved to processing`,
+      );
+    }
+
+    await this.audit.record({
+      action: 'order.processing',
+      entityType: 'Order',
+      entityId: orderId,
+      actorId: actor.id,
+      actorEmail: actor.email,
+      actorRole: actor.role,
+      before: { status: order.status },
+      after: { status: OrderStatus.PROCESSING },
+    });
+
+    return { orderNumber: order.orderNumber, status: OrderStatus.PROCESSING };
   }
 
   async markPaid(

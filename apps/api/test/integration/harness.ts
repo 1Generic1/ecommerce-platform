@@ -11,6 +11,7 @@ import { PaymentsModule } from '../../src/modules/payments/payments.module';
 import { PaymentsService } from '../../src/modules/payments/payments.service';
 import { PAYMENT_PROVIDER } from '../../src/modules/payments/providers/payment-provider';
 import { RefundsService } from '../../src/modules/payments/refunds.service';
+import { ShipmentsService } from '../../src/modules/orders/shipments.service';
 import { StubPaymentProvider } from '../../src/modules/payments/providers/stub.provider';
 import { PrismaModule } from '../../src/prisma/prisma.module';
 import { PrismaService } from '../../src/prisma/prisma.service';
@@ -21,6 +22,9 @@ export interface Harness {
   payments: PaymentsService;
   orders: OrdersService;
   refunds: RefundsService;
+  // Provided and exported by OrdersModule beside OrdersService, so this needs
+  // no extra import in the module list below.
+  shipments: ShipmentsService;
   gateway: StubPaymentProvider;
   close: () => Promise<void>;
 }
@@ -100,6 +104,7 @@ export async function createHarness(): Promise<Harness> {
     payments: module.get(PaymentsService),
     orders: module.get(OrdersService),
     refunds: module.get(RefundsService),
+    shipments: module.get(ShipmentsService),
     gateway: module.get<StubPaymentProvider>(PAYMENT_PROVIDER),
     close: async () => {
       await module.close();

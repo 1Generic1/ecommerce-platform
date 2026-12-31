@@ -117,6 +117,79 @@ export async function seedPurchasable(
   };
 }
 
+// Adds a SECOND purchasable line to an existing cart: its own category,
+// product, variant and inventory row, so the resulting order has two lines
+// that can go in different parcels.
+//
+// Separate from seedPurchasable rather than an option on it, because every
+// existing spec depends on that fixture producing exactly one line and a
+// `lines` option would quietly change what they are testing.
+export async function addCartLine(
+  prisma: PrismaService,
+  cartId: string,
+  opts: { quantity?: number; priceMinor?: number; cartQuantity?: number } = {},
+): Promise<{ productId: string; variantId: string; cartItemId: string; quantity: number; priceMinor: number }> {
+  const quantity = opts.quantity ?? 10;
+  const priceMinor = opts.priceMinor ?? 150_000;
+  const cartQuantity = opts.cartQuantity ?? 1;
+  const suffix = randomUUID().slice(0, 8);
+
+  const product = await prisma.product.create({
+    data: {
+      name: `Second Product ${suffix}`,
+      slug: `second-product-${suffix}`,
+      isActive: true,
+      category: {
+        create: {
+          name: `Second Category ${suffix}`,
+          slug: `second-category-${suffix}`,
+        },
+      },
+      variants: {
+        create: {
+          sku: `SECOND-${suffix}`,
+          name: 'Default',
+          priceMinor,
+          isActive: true,
+          inventory: {
+            create: { quantity, reserved: 0, available: quantity },
+          },
+        },
+      },
+    },
+    include: { variants: true },
+  });
+
+  const variant = product.variants[0];
+
+  const item = await prisma.cartItem.create({
+    data: { cartId, variantId: variant.id, quantity: cartQuantity },
+  });
+
+  return {
+    productId: product.id,
+    variantId: variant.id,
+    cartItemId: item.id,
+    quantity,
+    priceMinor,
+  };
+}
+
+// Moves a parcel's shippedAt into the past, for findStalledShipments'
+// threshold (STALLED_SHIPMENT_DAYS, 14). Same reasoning as agePayment: an
+// age-based selection cannot be tested by waiting, and this one would mean
+// waiting a fortnight.
+export async function ageShipment(
+  prisma: PrismaService,
+  shipmentId: string,
+  days = 20,
+): Promise<void> {
+  await prisma.shipment.updateMany({
+    where: { id: shipmentId },
+    data: { shippedAt: new Date(Date.now() - days * 86_400_000) },
+  });
+}
+
 // Moves a payment's createdAt into the past so the gateway reconciler's
 // age cutoff (RECONCILE_AFTER_MINUTES) considers it.
 //
