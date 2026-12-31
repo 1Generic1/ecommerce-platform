@@ -4,6 +4,7 @@ import { CatalogAdminService } from '../modules/catalog/catalog-admin.service';
 import { InventoryService } from '../modules/inventory/inventory.service';
 import { OrdersService } from '../modules/orders/orders.service';
 import { PaymentsService } from '../modules/payments/payments.service';
+import { ShipmentsService } from '../modules/orders/shipments.service';
 import { RefundsService } from '../modules/payments/refunds.service';
 import { SCHEDULES } from './job-scheduler.service';
 import * as jobs from './jobs.constants';
@@ -42,13 +43,14 @@ describe('MaintenanceProcessor wiring', () => {
   it('declares at least the five jobs this suite knows about', () => {
     // A floor, not an exact count — a sixth job should not fail this file,
     // it should be picked up by the two checks below.
-    expect(declared.length).toBeGreaterThanOrEqual(5);
+    expect(declared.length).toBeGreaterThanOrEqual(6);
     expect(declared.map((d) => d.name)).toEqual(
       expect.arrayContaining([
         'ReservationExpiryJob',
         'InventoryReconcileJob',
         'GatewayReconcileJob',
         'RefundReconcileJob',
+        'ShipmentReconcileJob',
         'MinPriceReconcileJob',
       ]),
     );
@@ -94,6 +96,7 @@ describe('MaintenanceProcessor wiring', () => {
       [jobs.InventoryReconcileJob]: 'inventory.reconcileReserved',
       [jobs.GatewayReconcileJob]: 'payments.reconcilePendingPayments',
       [jobs.RefundReconcileJob]: 'refunds.reconcilePendingRefunds',
+      [jobs.ShipmentReconcileJob]: 'shipments.reconcileShippedQuantity',
       [jobs.MinPriceReconcileJob]: 'catalogAdmin.reconcileMinPrices',
     };
 
@@ -130,6 +133,12 @@ describe('MaintenanceProcessor wiring', () => {
             scanned: 0,
           }),
         } as unknown as RefundsService,
+        {
+          reconcileShippedQuantity: record(
+            'shipments.reconcileShippedQuantity',
+            { scanned: 0, fixed: 0, impossible: 0 },
+          ),
+        } as unknown as ShipmentsService,
       );
     });
 
@@ -190,6 +199,13 @@ describe('MaintenanceProcessor wiring', () => {
         {
           reconcilePendingRefunds: async () => ({ scanned: 0 }),
         } as unknown as RefundsService,
+        {
+          reconcileShippedQuantity: async () => ({
+            scanned: 0,
+            fixed: 0,
+            impossible: 0,
+          }),
+        } as unknown as ShipmentsService,
       );
 
       await expect(

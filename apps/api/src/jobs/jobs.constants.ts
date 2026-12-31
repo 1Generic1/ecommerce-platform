@@ -17,3 +17,8 @@ export const GatewayReconcileJob = 'gateway-reconcile';
 // processor's switch. maintenance.processor.spec.ts asserts both, because this
 // one was written, tested and left unscheduled for a fortnight.
 export const RefundReconcileJob = 'refund-reconcile';
+
+// Recomputes order_items.shippedQuantity from the parcels that actually hold
+// each line. The counterpart to inventory-reconcile, for the second
+// denormalised counter in the system.
+export const ShipmentReconcileJob = 'shipment-reconcile';

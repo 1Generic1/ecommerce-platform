@@ -17,6 +17,8 @@ import { PaymentsService } from '../../src/modules/payments/payments.service';
 import { PAYMENT_PROVIDER } from '../../src/modules/payments/providers/payment-provider';
 import { StubPaymentProvider } from '../../src/modules/payments/providers/stub.provider';
 import { RefundsService } from '../../src/modules/payments/refunds.service';
+import { ShipmentsService } from '../../src/modules/orders/shipments.service';
+import { ShipmentsService } from '../../src/modules/orders/shipments.service';
 import { PrismaModule } from '../../src/prisma/prisma.module';
 import { PrismaService } from '../../src/prisma/prisma.service';
 
@@ -32,7 +34,9 @@ export interface E2EHarness {
   prisma: PrismaService;
   payments: PaymentsService;
   refunds: RefundsService;
+  shipments: ShipmentsService;
   orders: OrdersService;
+  shipments: ShipmentsService;
   gateway: StubPaymentProvider;
   makeUser: (role: Role) => Promise<TestUser>;
   tokenFor: (user: TestUser) => Promise<string>;
@@ -110,7 +114,9 @@ export async function createE2EHarness(): Promise<E2EHarness> {
     prisma,
     payments: module.get(PaymentsService),
     refunds: module.get(RefundsService),
+    shipments: module.get(ShipmentsService),
     orders: module.get(OrdersService),
+    shipments: module.get(ShipmentsService),
     gateway: module.get<StubPaymentProvider>(PAYMENT_PROVIDER),
 
     // A real user row, because a token alone is not enough: the strategy

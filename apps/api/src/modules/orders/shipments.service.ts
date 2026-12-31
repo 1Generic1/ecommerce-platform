@@ -606,6 +606,135 @@ export class ShipmentsService {
     });
   }
 
+  // ---------- reconciler ----------
+
+  // shippedQuantity is a denormalised counter, so something has to be able to
+  // recompute it from first principles. inventory.reserved has had that since
+  // the orders module; this is its counterpart, and the invariants doc's rule
+  // is that every such counter owes one.
+  //
+  // The truth is the sum of ShipmentItem.quantity across the order item's
+  // non-CANCELLED parcels. Drift comes from a failed release during a cancel —
+  // which flags the order but repairs nothing — or from a hand correction.
+  //
+  // Keyset-paginated by order item id, the same shape as reconcileMinPrices
+  // and for the same reason: an unordered LIMIT can return the same rows every
+  // iteration while others stay drifted forever.
+  //
+  // WARNING: the SELECT and the UPDATE each compute the expected allocation
+  // independently and must stay in agreement. If one changes (the CANCELLED
+  // filter, the SUM, the IS DISTINCT FROM) without the other, the SELECT keeps
+  // finding drift the UPDATE will not repair: every run walks the whole table,
+  // logs a warning per line, and reports fixed: 0. A persistent drift count
+  // with fixed: 0 is the signature of exactly that mismatch.
+  async reconcileShippedQuantity(): Promise<{
+    scanned: number;
+    fixed: number;
+    impossible: number;
+  }> {
+    const BATCH = 500;
+    let scanned = 0;
+    let fixed = 0;
+    let impossible = 0;
+    let cursor = '';
+
+    for (;;) {
+      const drifted = await this.prisma.$queryRaw<
+        Array<{
+          id: string;
+          stored: number;
+          expected: number;
+          ordered: number;
+        }>
+      >(Prisma.sql`
+        SELECT oi.id,
+               oi."shippedQuantity"      AS stored,
+               COALESCE(s.allocated, 0)::int AS expected,
+               oi.quantity               AS ordered
+        FROM order_items oi
+        LEFT JOIN (
+          SELECT si."orderItemId", SUM(si.quantity) AS allocated
+          FROM shipment_items si
+          JOIN shipments sh ON sh.id = si."shipmentId"
+          WHERE sh.status <> 'CANCELLED'
+          GROUP BY si."orderItemId"
+        ) s ON s."orderItemId" = oi.id
+        WHERE oi."shippedQuantity" IS DISTINCT FROM COALESCE(s.allocated, 0)::int
+          AND oi.id > ${cursor}
+        ORDER BY oi.id
+        LIMIT ${BATCH}
+      `);
+
+      if (drifted.length === 0) {
+        break;
+      }
+
+      scanned += drifted.length;
+
+      for (const row of drifted) {
+        // A true allocation above what was ordered is not drift, it is
+        // corruption: parcels between them claim more units than the line
+        // holds, which the allocation guard cannot produce. The repair below
+        // skips these, because writing one would violate
+        // order_items_shipped_within_ordered and take the whole batch — and
+        // the correct value is not knowable from here anyway.
+        if (row.expected > row.ordered) {
+          impossible += 1;
+
+          this.logger.error(
+            `order_items.${row.id} has ${row.expected} unit(s) allocated to live parcels but only ${row.ordered} were ordered. Not repairable automatically: find the parcels and decide which is wrong.`,
+          );
+
+          continue;
+        }
+
+        this.logger.warn(
+          `shippedQuantity drift on order item ${row.id}: stored ${row.stored}, expected ${row.expected}`,
+        );
+      }
+
+      const ids = drifted
+        .filter((d) => d.expected <= d.ordered)
+        .map((d) => d.id);
+
+      if (ids.length > 0) {
+        // Zero affected rows is normal rather than an error: a concurrent
+        // pack or cancel may have corrected these between the select and the
+        // update. The cursor advances regardless, so the loop terminates.
+        const affected = await this.prisma.$executeRaw(Prisma.sql`
+          UPDATE order_items oi
+          SET "shippedQuantity" = v.allocated
+          FROM (
+            SELECT o.id,
+                   COALESCE((
+                     SELECT SUM(si.quantity)
+                     FROM shipment_items si
+                     JOIN shipments sh ON sh.id = si."shipmentId"
+                     WHERE si."orderItemId" = o.id
+                       AND sh.status <> 'CANCELLED'
+                   ), 0)::int AS allocated,
+                   o.quantity
+            FROM order_items o
+            WHERE o.id IN (${Prisma.join(ids)})
+          ) v
+          WHERE oi.id = v.id
+            AND oi."shippedQuantity" IS DISTINCT FROM v.allocated
+            AND v.allocated <= v.quantity
+        `);
+
+        fixed += affected;
+      }
+
+      cursor = drifted[drifted.length - 1].id;
+
+      if (drifted.length < BATCH) {
+        break;
+      }
+    }
+
+    return { scanned, fixed, impossible };
+  }
+
   // ---------- plumbing ----------
 
   // The order row, claimed first on every path. Nothing writes it here; the

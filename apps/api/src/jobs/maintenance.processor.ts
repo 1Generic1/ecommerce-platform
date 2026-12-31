@@ -5,6 +5,7 @@ import { CatalogAdminService } from '../modules/catalog/catalog-admin.service';
 import { InventoryService } from '../modules/inventory/inventory.service';
 import { OrdersService } from '../modules/orders/orders.service';
 import { PaymentsService } from '../modules/payments/payments.service';
+import { ShipmentsService } from '../modules/orders/shipments.service';
 import { RefundsService } from '../modules/payments/refunds.service';
 import {
   GatewayReconcileJob,
@@ -13,6 +14,7 @@ import {
   MinPriceReconcileJob,
   RefundReconcileJob,
   ReservationExpiryJob,
+  ShipmentReconcileJob,
 } from './jobs.constants';
 
 // One worker for scheduled maintenance, keyed by job name. Webhook retries
@@ -44,6 +46,9 @@ export class MaintenanceProcessor extends WorkerHost {
     // Exported by PaymentsModule alongside PaymentsService, so JobsModule
     // needs no new import for this.
     private readonly refunds: RefundsService,
+    // Exported by OrdersModule beside OrdersService, which JobsModule already
+    // imports for the expiry sweep.
+    private readonly shipments: ShipmentsService,
   ) {
     super();
   }
@@ -90,6 +95,21 @@ export class MaintenanceProcessor extends WorkerHost {
       // saying how much, which is a data problem rather than a slow one.
       case RefundReconcileJob:
         return this.refunds.reconcilePendingRefunds();
+
+      // Same contract as the inventory repair: a clean night says nothing, a
+      // repair is a warning with the numbers attached, and an allocation that
+      // exceeds what was ordered is an error this cannot fix.
+      case ShipmentReconcileJob: {
+        const result = await this.shipments.reconcileShippedQuantity();
+
+        if (result.fixed > 0) {
+          this.logger.warn(
+            `Repaired shippedQuantity on ${result.fixed} order line(s) of ${result.scanned} drifted`,
+          );
+        }
+
+        return result;
+      }
 
       case MinPriceReconcileJob:
         return this.catalogAdmin.reconcileMinPrices();

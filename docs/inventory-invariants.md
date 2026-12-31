@@ -65,24 +65,38 @@ checked against quantities actually on the order. Nothing else may call it.
 inflated by a double restock is indistinguishable from stock somebody put on
 the shelf. See "Invariant: inventory.reserved".
 
-## OPEN — the updateStock race
+## Inventory: updateStock is atomic — done
 
-`CatalogAdminService.updateStock` reads `reserved`, then writes `available`
-computed from the value it read:
+For two months this read `reserved`, then wrote `available` computed from the
+value it had read:
 
     t1  admin:  findUnique -> reserved = 5
     t2  order:  UPDATE reserved = 7
     t3  admin:  UPDATE quantity = 10, available = 10 - 5 = 5   <- should be 3
 
-Dormant until orders began writing `reserved`. The constraint catches it, so
-the admin's save fails loudly rather than persisting a wrong value — but a
-failed save is still a bug.
+Dormant while nothing else wrote `reserved`, and a real race from the day
+checkout started reserving stock. The CHECK constraint caught it, so it
+surfaced as a 500 on the admin's save rather than a wrong number — a failed
+save, which is still a bug.
 
-Fix, either:
-  - compute in SQL:  SET quantity = $1, available = $1 - reserved
-  - or run the read and the write in one transaction with SELECT ... FOR UPDATE
+Both decisions now live in the WHERE clause. The floor was a second
+check-then-write hiding in plain sight, so it moved too:
 
-Do this with the orders module, not after it.
+    UPDATE inventory
+    SET quantity  = $1,
+        available = $1 - reserved
+    WHERE "variantId" = $2
+      AND reserved <= $1
+
+Zero rows means the floor was breached, and only then is `reserved` read, to
+say by how much. The pre-read that survives feeds the audit row's
+before-values and nothing else — the comment above the method says so,
+because the next person will otherwise assume it still decides something.
+
+Note what this does NOT have: a test. Catalog has no integration coverage, and
+a deterministic regression test for the race is not really writable — both
+implementations pass single-threaded. The guarantee here is the shape of the
+statement, not a red-green cycle.
 
 ## Reservation expiry — done
 
@@ -359,9 +373,95 @@ at the top of `refunds.int-spec.ts`: the reconciler's `skipped` counter needs
 two concurrent writers to reach, and the currency-mismatch refusal needs a
 hand-corrected row that the constraints above make unwritable through the code.
 
+## Fulfilment: parcels and what the order says
+
+An order ships in one or more parcels. `Shipment` rows hold the carrier and
+tracking; `ShipmentItem` rows say which order lines, and how many of each, are
+in a given parcel.
+
+**There is no FULFILLED status and there should not be one.** `OrderStatus`
+already has SHIPPED and DELIVERED, `markRefunded` already accepts both, and a
+third name for the same thing would mean teaching the refund path about it for
+no gain. The two roll up from the parcels:
+
+- every line fully allocated, and no live parcel still PENDING → **SHIPPED**
+- all of that, and every live parcel DELIVERED → **DELIVERED**
+
+Those are two different facts and both are worth having. The first says the
+warehouse is finished; the second says the customer has everything and the
+return window has started. One flag would lose the first, which is the question
+the packing bench actually asks.
+
+CANCELLED parcels are excluded from every rollup: they carry nothing and their
+quantities have gone back to the pool.
+
+**Shipping touches no inventory at all.** Stock came down when the money
+arrived, so a parcel going out moves nothing. The only counter fulfilment
+maintains is `OrderItem.shippedQuantity`.
+
+**A cancelled parcel that was in transit reverts the order to PAID** and raises
+`shipment_cancelled`. Leaving it SHIPPED would hide a lost parcel behind a
+green status. Cancelling a parcel on a DELIVERED order is refused outright:
+that is a return, which means money and possibly stock coming back, and none
+of it is built.
+
+## Fulfilment: the one place a lock beats a guarded write
+
+Everywhere else in this codebase the rule is to put the guard in the WHERE
+clause of the write, because every decision collapses into a compare-and-set
+on one row. The allocation obeys that rule:
+
+    UPDATE order_items
+    SET "shippedQuantity" = "shippedQuantity" + $3
+    WHERE id = $1 AND "orderId" = $2
+      AND "shippedQuantity" + $3 <= quantity
+
+`orderId` is in there as well as the id: without it a parcel could carry
+another order's line, and `order_items_shipped_within_ordered` would be
+perfectly happy about it, because the arithmetic on that line is still valid.
+
+The ROLLUP cannot obey it. It reads every line and every live parcel before
+deciding, and two parcels handed over at the same moment each read a snapshot
+in which the other is still PENDING — because neither has committed. Both
+conclude "not everything is out", neither moves the order, and an order whose
+every parcel has shipped sits at PAID for good.
+
+Pushing the aggregate into the WHERE clause does not fix it:
+
+    UPDATE orders SET status = 'SHIPPED'
+    WHERE id = $1 AND status IN ('PAID','PROCESSING')
+      AND NOT EXISTS (SELECT 1 FROM order_items WHERE "orderId" = $1 AND "shippedQuantity" < quantity)
+      AND NOT EXISTS (SELECT 1 FROM shipments  WHERE "orderId" = $1 AND status = 'PENDING')
+
+The competing transactions write `shipments` and `order_items`, not `orders`,
+so neither blocks on a row the other holds, and each subquery reads a snapshot
+that cannot see the other's uncommitted parcel. Guard-in-the-WHERE works when
+the decision is about the row being written; it cannot see work another
+transaction is still holding.
+
+So every path that creates, ships, delivers or cancels a parcel claims the
+ORDER row first:
+
+    SELECT id FROM orders WHERE id = :orderId FOR UPDATE
+
+Lock order is `orders → order_items → shipments`, which nests inside the house
+rule that `orders` comes first. Refund settlement claims the same row, so the
+two serialise rather than interleave. Taking the lock late would mean holding
+`order_items` locks while waiting for `orders` — the inversion that deadlocks.
+
+The rollup then asks for the end state it believes in and lets the guards
+decide whether anything moves: `markShipped`, then `markDelivered`, then
+`revertFulfilment`, each guarded on the status it may come from. A refund that
+settled a moment earlier leaves the order REFUNDED, every guard matches zero
+rows, and nothing overwrites it. markShipped runs before markDelivered even
+when both apply, which is what guarantees no order carries a delivery date
+without a dispatch date.
+
+Covered by `shipments.int-spec.ts`, including two concurrent hand-overs.
+
 ## Jobs and reservation expiry
 
-Five schedules, all on the `maintenance` queue:
+Six schedules, all on the `maintenance` queue:
 
 | job | cadence | what it repairs |
 | --- | --- | --- |
@@ -369,6 +469,7 @@ Five schedules, all on the `maintenance` queue:
 | `gateway-reconcile` | every 5 min | charges no webhook ever reported |
 | `refund-reconcile` | every 10 min | refunds the gateway never resolved |
 | `inventory-reconcile` | 03:20 UTC | `inventory.reserved` drift |
+| `shipment-reconcile` | 03:35 UTC | `OrderItem.shippedQuantity` drift |
 | `min-price-reconcile` | 03:50 UTC | `Product.minPriceMinor` drift |
 
 A scheduled job needs three things to agree — a constant in
@@ -465,6 +566,44 @@ Note what it cannot do: it recomputes `reserved` and never `quantity`. A
 somebody counted onto the shelf, and no reconciler can tell the difference. See
 "Inventory: restock is the unguarded write".
 
+## Invariant: order_items.shippedQuantity
+
+The second denormalised counter in the system, and the rule above applies to it
+too: it must equal the sum of `ShipmentItem.quantity` across the line's
+non-CANCELLED parcels, and `reconcileShippedQuantity` recomputes exactly that
+nightly at 03:35.
+
+Drift has one reachable cause. When a cancelled parcel cannot release a line —
+because the counter was already below what that parcel claimed — the cancel
+stands, the order is flagged `shipment_release_failed`, and the counter is left
+wrong. Rolling the cancel back instead would leave a lost parcel marked in
+transit forever, which is worse. Until the reconciler runs, those units are
+allocated to a parcel that no longer exists and `unshippedLines` under-reports
+what is left to pack.
+
+Find drift:
+
+```sql
+SELECT oi.id, oi."shippedQuantity" AS stored,
+       COALESCE(s.allocated, 0)::int AS expected
+FROM order_items oi
+LEFT JOIN (
+  SELECT si."orderItemId", SUM(si.quantity) AS allocated
+  FROM shipment_items si
+  JOIN shipments sh ON sh.id = si."shipmentId"
+  WHERE sh.status <> 'CANCELLED'
+  GROUP BY si."orderItemId"
+) s ON s."orderItemId" = oi.id
+WHERE oi."shippedQuantity" IS DISTINCT FROM COALESCE(s.allocated, 0)::int;
+```
+
+The reconciler refuses one case: a line whose live parcels claim MORE than was
+ordered. That is not drift, it is corruption the allocation guard cannot
+produce, the correct value is not knowable from a reconciler, and writing it
+would violate `order_items_shipped_within_ordered` and take the whole batch
+with it. Those rows are counted as `impossible` and logged at error for a
+person.
+
 ## Deployment checklist additions
 
 - Scrape `GET /api/health` and alert on `status: "degraded"`.
@@ -475,6 +614,8 @@ somebody counted onto the shelf, and no reconciler can tell the difference. See
   double payment, or a reconciler that had to settle a real payment) and
   `RefundsService` (a refund the gateway declined, one it cannot complete
   without intervention at its end, one it confirmed without saying how much,
-  and a full refund that could not close its order).
+  and a full refund that could not close its order), and `ShipmentsService`
+  (a parcel cancelled in transit, a line that could not be released, and an
+  allocation above what was ordered).
 - Every one of those error lines means a specific person is owed money or
   goods. None of them is a metric; each is a thing to go and look at.

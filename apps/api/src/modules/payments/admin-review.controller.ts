@@ -18,6 +18,7 @@ import { OrdersService } from '../orders/orders.service';
 import { RequestRefundDto } from './dto/request-refund.dto';
 import { ResolveReviewDto } from './dto/resolve-review.dto';
 import { PaymentsService } from './payments.service';
+import { ShipmentsService } from '../orders/shipments.service';
 import { RefundsService } from './refunds.service';
 
 // The operations queue: everything that needs a person today.
@@ -34,14 +35,17 @@ export class AdminReviewController {
     private readonly orders: OrdersService,
     private readonly payments: PaymentsService,
     private readonly refunds: RefundsService,
+    // Exported by OrdersModule, which this module already imports for the
+    // order lifecycle, so there is no new module wiring for this.
+    private readonly shipments: ShipmentsService,
   ) {}
 
-  // Five independent signals, deliberately on one route: the question being
-  // asked is "what needs attention", and five endpoints would mean five
+  // Six independent signals, deliberately on one route: the question being
+  // asked is "what needs attention", and six endpoints would mean six
   // things to remember to check.
   //
   // flaggedOrders are incidents the system noticed as they happened. The
-  // other four are swept from state, so they catch incidents that happened
+  // other five are swept from state, so they catch incidents that happened
   // while the process that would have flagged them was dead — which is
   // exactly when flags get lost.
   //
@@ -55,6 +59,11 @@ export class AdminReviewController {
   // either way. The refund reconciler asks about these every ten minutes, so
   // anything still here after a day means the gateway itself is sitting on it
   // and no amount of waiting will help.
+  //
+  // stuckShipments is the same shape for goods rather than money: a parcel
+  // that has been in transit far longer than any courier's worst case. Nothing
+  // is wrong with our data there — the parcel is the problem — so no
+  // reconciler can clear it and only a person chasing the carrier can.
   @Get('orders/needs-review')
   async needsReview() {
     const [
@@ -63,12 +72,14 @@ export class AdminReviewController {
       doublePaidOrders,
       unmatchedReferences,
       stuckRefunds,
+      stuckShipments,
     ] = await Promise.all([
       this.orders.listNeedsReview(),
       this.payments.findStalledWebhooks(),
       this.payments.findDoublePaidOrders(),
       this.payments.findUnmatchedWebhookReferences(),
       this.refunds.findStuckRefunds(),
+      this.shipments.findStalledShipments(),
     ]);
 
     return {
@@ -78,12 +89,14 @@ export class AdminReviewController {
         doublePaidOrders: doublePaidOrders.length,
         unmatchedReferences: unmatchedReferences.length,
         stuckRefunds: stuckRefunds.length,
+        stuckShipments: stuckShipments.length,
       },
       flaggedOrders,
       stalledWebhooks,
       doublePaidOrders,
       unmatchedReferences,
       stuckRefunds,
+      stuckShipments,
     };
   }
 

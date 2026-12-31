@@ -6,7 +6,7 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
-import { OrderStatus, Prisma, Role } from '@prisma/client';
+import { OrderStatus, Prisma, Role, ShipmentStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { CartService, type CartOwner } from '../cart/cart.service';
@@ -56,12 +56,39 @@ export type ReviewReason =
   // A parcel that has been in transit far longer than the carrier's own
   // worst case. Nothing is wrong with our data; the parcel is the problem.
   | 'shipment_stalled'
-   // A cancelled parcel whose lines could not be released, because
+  // A cancelled parcel whose lines could not be released, because
   // shippedQuantity was already below what it claimed. The units stay
   // allocated to a parcel that no longer exists and no reconciler repairs
   // them, so this is a correction somebody makes by hand.
   | 'shipment_release_failed';
   
+// What a customer may see of a parcel. A select rather than an include,
+// because Shipment also carries createdBy (an admin's user id), origin (which
+// warehouse packed it) and notes (written for colleagues), none of which
+// belong in a customer-facing payload.
+const CUSTOMER_SHIPMENT_SELECT = {
+  shipmentNumber: true,
+  status: true,
+  carrier: true,
+  trackingNumber: true,
+  trackingUrl: true,
+  shippedAt: true,
+  deliveredAt: true,
+  items: {
+    select: {
+      quantity: true,
+      orderItem: {
+        select: {
+          id: true,
+          productName: true,
+          variantName: true,
+          sku: true,
+        },
+      },
+    },
+  },
+} as const;
+
 type CartView = Awaited<ReturnType<CartService['getCart']>>;
 type CartLine = CartView['items'][number];
 
@@ -219,9 +246,23 @@ export class OrdersService {
   async findOne(userId: string, id: string) {
     // Scoped by userId rather than fetched then checked, so a wrong owner and
     // a missing id are the same 404.
+    //
+    // Cancelled parcels are left out. A customer who was given a tracking
+    // number and then sees the parcel marked CANCELLED with no explanation
+    // phones support; one whose order simply reads as being prepared again,
+    // while the review queue has somebody following it up, is told the real
+    // story by a person. The parcel rows stay in the database either way.
     const order = await this.prisma.order.findFirst({
       where: { id, userId },
-      include: { items: true, payments: true },
+      include: {
+        items: true,
+        payments: true,
+        shipments: {
+          where: { status: { not: ShipmentStatus.CANCELLED } },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          select: CUSTOMER_SHIPMENT_SELECT,
+        },
+      },
     });
     if (!order) {
       throw new NotFoundException('Order not found');

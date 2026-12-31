@@ -13,6 +13,7 @@ import {
   MinPriceReconcileJob,
   RefundReconcileJob,
   ReservationExpiryJob,
+  ShipmentReconcileJob,
 } from './jobs.constants';
 
 // Cron patterns run in the server's timezone, which is UTC in the container.
@@ -44,6 +45,7 @@ export const SCHEDULES: {
 }[] = [
   { id: ReservationExpiryJob, repeat: { every: 60_000 } },
   { id: InventoryReconcileJob, repeat: { pattern: '20 3 * * *' } },
+  { id: ShipmentReconcileJob, repeat: { pattern: '35 3 * * *' } },
   { id: GatewayReconcileJob, repeat: { every: 300_000 } },
   { id: RefundReconcileJob, repeat: { every: 600_000 } },
   { id: MinPriceReconcileJob, repeat: { pattern: '50 3 * * *' } },

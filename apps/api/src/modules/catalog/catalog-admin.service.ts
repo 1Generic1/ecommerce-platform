@@ -312,17 +312,23 @@ export class CatalogAdminService {
 
   // ---------- stock ----------
 
-  // NOTE: inventory has a DB check constraint available = quantity - reserved.
-  // Any write that changes quantity or reserved MUST set available in the same
-  // statement, or Postgres rejects it. Prefer reserve()/release() helpers over
-  // writing inventory directly once those exist.
+  // inventory carries CHECK (available = quantity - reserved), so any write
+  // that changes quantity MUST set available in the same statement or Postgres
+  // rejects it. Every other write to this table goes through
+  // InventoryService's reserve/release/commit; this is the admin's own path,
+  // and it is the only one that sets quantity to an absolute value.
   //
-  // Also: this method reads reserved, then writes available from the value it
-  // read. Safe today because nothing writes reserved yet. Once cart/orders
-  // mutate reserved, this becomes a race — fix it then by computing available
-  // in one SQL statement (SET quantity = $1, available = $1 - reserved) or by
-  // running the read and write inside a single transaction.
-  // See docs/inventory-invariants.md
+  // Both conditions live in the WHERE clause. This method used to read
+  // reserved, compare dto.quantity against it, and then write available from
+  // the value it had read — two decisions made from a stale number. That was
+  // harmless while nothing else wrote reserved, and became a real race the day
+  // checkout started reserving stock: a checkout landing between the read and
+  // the write produced an available that was wrong by that order's quantity,
+  // which the constraint rejected as a 500 on the admin's save.
+  //
+  // Now the arithmetic is Postgres's and the floor is a condition on the row
+  // being written, so a concurrent reservation makes this match zero rows
+  // instead of writing a wrong one. See docs/inventory-invariants.md.
   async updateStock(variantId: string, dto: UpdateStockDto, actor?: AuthUser) {
     // Defence in depth: the DTO validates this, but the service should not
     // trust its caller if the DTO is ever bypassed by a bulk endpoint.
@@ -330,27 +336,53 @@ export class CatalogAdminService {
       throw new BadRequestException('quantity must be a non-negative integer');
     }
 
-    const inventory = await this.prisma.inventory.findUnique({
+    // Read for the audit trail's before-values and for a clean 404. Nothing
+    // below decides anything from it — that is the whole point of the change.
+    // A concurrent reservation can make before.reserved stale by the time the
+    // UPDATE runs, which costs an audit row a slightly old number and costs
+    // correctness nothing.
+    const before = await this.prisma.inventory.findUnique({
       where: { variantId },
       select: { reserved: true, quantity: true, lowStockAt: true },
     });
-    if (!inventory) {
+
+    if (!before) {
       throw new NotFoundException('Variant not found');
     }
 
-    if (dto.quantity < inventory.reserved) {
+    // undefined means "leave lowStockAt alone"; an explicit null means "clear
+    // it". COALESCE would collapse those two into one, so the assignment is
+    // composed in or left out instead.
+    const lowStock =
+      dto.lowStockAt !== undefined
+        ? Prisma.sql`, "lowStockAt" = ${dto.lowStockAt}`
+        : Prisma.empty;
+
+    const affected = await this.prisma.$executeRaw(Prisma.sql`
+      UPDATE inventory
+      SET quantity  = ${dto.quantity},
+          available = ${dto.quantity} - reserved${lowStock}
+      WHERE "variantId" = ${variantId}
+        AND reserved <= ${dto.quantity}
+    `);
+
+    if (affected !== 1) {
+      // Zero rows means the floor was breached, and only now — after the
+      // write has already declined — is it worth reading reserved to say by
+      // how much. The row cannot have vanished: before was found and
+      // inventory rows are never deleted while a variant exists.
+      const current = await this.prisma.inventory.findUnique({
+        where: { variantId },
+        select: { reserved: true },
+      });
+
       throw new BadRequestException(
-        `Cannot set quantity below reserved units (${inventory.reserved})`,
+        `Cannot set quantity below reserved units (${current?.reserved ?? before.reserved})`,
       );
     }
 
-    const updated = await this.prisma.inventory.update({
+    const updated = await this.prisma.inventory.findUniqueOrThrow({
       where: { variantId },
-      data: {
-        quantity: dto.quantity,
-        available: dto.quantity - inventory.reserved,
-        ...(dto.lowStockAt !== undefined ? { lowStockAt: dto.lowStockAt } : {}),
-      },
     });
 
     await this.audit.record({
@@ -361,8 +393,8 @@ export class CatalogAdminService {
       entityType: 'ProductVariant',
       entityId: variantId,
       before: {
-        quantity: inventory.quantity,
-        lowStockAt: inventory.lowStockAt,
+        quantity: before.quantity,
+        lowStockAt: before.lowStockAt,
       },
       after: { quantity: updated.quantity, lowStockAt: updated.lowStockAt },
     });
